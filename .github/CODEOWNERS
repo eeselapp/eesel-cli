@@ -1,0 +1,6 @@
+# A founder approves any change here: the installer the README pipes into sh straight from main, what runs in Claude
+# Code sessions in this repo, and the merge rule itself. The Merge approval check (.github/scripts/merge_approval.py,
+# FOUNDER_PATHS) holds the same paths and never counts eesel-guardian's approval on them.
+/install @amoghs @rob-err
+/.claude/ @amoghs @rob-err
+/.github/ @amoghs @rob-err
