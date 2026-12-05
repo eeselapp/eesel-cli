@@ -1,0 +1,122 @@
+# Merge approval: a required status check on pull requests into main.
+#
+# A PR needs one approval on its latest commit (or on an older commit with
+# exactly the same changes) from someone who neither opened it nor wrote its
+# latest change:
+#
+#   founder paths      a founder (amoghs, rob-err), unless a founder wrote it
+#   everything else    anyone with write access, or eesel-guardian
+#
+# The founder paths (FOUNDER_PATHS in the script) are `install`, which the
+# README pipes into sh straight from main, .claude/ and .github/. A founder's
+# own change merges without an approval. eesel-guardian's approval counts as
+# "anyone else" on everything else; eesel-engineer[bot] and every other app's
+# approval never count. The main ruleset requiring this check is also what
+# turns eesel-guardian's reviews on for this repo (slack ops/support-vps/
+# reviewer.py, unsafe_reason). Ported from eeselapp/eesel-plugins'
+# merge-approval.yml.
+#
+# The rule and its tests: .github/scripts/merge_approval.py.
+#
+# The script is checked out from main, not from the PR, so a PR is judged by
+# the rules on main even when it changes them. Only while main has no script
+# yet (the PR that adds it) does the run use the PR's own copy. This workflow
+# file itself comes from the PR; it is under .github/, so changing it needs a
+# founder's approval.
+
+name: Merge approval
+
+on:
+  pull_request:
+    # edited: changing a PR's base branch changes what it merges without a new commit.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  # write: to re-run this commit's earlier failed runs once it passes (last step).
+  actions: write
+
+# One group per event: GitHub shows a push run and a review run as two separate
+# "Merge approval" checks on the same commit, and a cancelled one blocks the
+# merge just like a failed one. A shared group would let a review cancel the
+# push run mid-flight.
+concurrency:
+  group: merge-approval-${{ github.event.pull_request.number }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  approval:
+    name: Merge approval
+    runs-on: ubuntu-latest
+    env:
+      FOUNDERS: amoghs,rob-err
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Use the PR's script while main has none
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          [ -f .github/scripts/merge_approval.py ] && exit 0
+          echo "::warning::main has no merge_approval.py yet; using this PR's copy."
+          git fetch --depth 1 origin "$HEAD_SHA"
+          git checkout "$HEAD_SHA" -- .github/scripts
+
+      - name: Collect the PR's data
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/merge-approval"
+          cd "$RUNNER_TEMP/merge-approval"
+          head_author=$("$GITHUB_WORKSPACE/.github/scripts/merge_approval_inputs.sh" "$REPO" "$PR_NUMBER")
+          echo "head_author=$head_author" >> "$GITHUB_OUTPUT"
+
+      - name: Check the approvals
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_AUTHOR: ${{ steps.inputs.outputs.head_author }}
+        run: |
+          cd "$RUNNER_TEMP/merge-approval"
+          if result=$(python3 "$GITHUB_WORKSPACE/.github/scripts/merge_approval.py" \
+               --pr-json pr.json --reviews-json reviews.json --files-json files.json \
+               --permissions-json permissions.json --head-commit-author "$HEAD_AUTHOR" \
+               --founders "$FOUNDERS" --expected-head-sha "$HEAD_SHA" 2> reason.txt); then
+            cat reason.txt
+            echo "Approved ($result)." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            cat reason.txt | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Re-run this commit's earlier failed runs
+        # A push run that failed before the approval arrived stays red next to
+        # this passing review run, and still blocks the merge. Re-running it
+        # re-reads the reviews, so it can only pass if the PR is approved now.
+        # Runs of this run's own event are skipped: this run already replaces
+        # them as that event's check, and a re-run joins this run's concurrency
+        # group and cancels it (slack PR #8103 looped 26 times on that).
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          gh api "repos/$REPO/actions/workflows/merge-approval.yml/runs?head_sha=$HEAD_SHA&per_page=50" \
+            --jq ".workflow_runs[] | select(.id != $RUN_ID and .event != \"$EVENT\" and .status == \"completed\" and (.conclusion == \"failure\" or .conclusion == \"cancelled\")) | .id" \
+            | while read -r id; do
+                echo "Re-running $id"
+                gh run rerun "$id" --repo "$REPO" || true
+              done
