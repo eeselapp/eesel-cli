@@ -4939,7 +4939,7 @@ def cmd_impersonate(args) -> int:
 
     if target == "clear":
         url = f"{creds['api_url']}/sysadmin/clear-impersonator-target"
-        status, payload = http_request_allow_error("GET", url, token=creds["token"])
+        status, payload = _sysadmin_write(url, creds["token"])
         if status != 200:
             err(f"clear-impersonator-target → {status}: {payload.get('error') or 'failed'}")
             if status in (401, 403):
@@ -4950,10 +4950,10 @@ def cmd_impersonate(args) -> int:
         ok("Impersonation cleared.")
         return 0
 
-    # GET-with-side-effect, matching the /sysadmin/* convention. The target
-    # user id goes in the `target` query param.
+    # POST-only since 5 Dec 2026 (eeselapp/slack#13009). The target user id goes
+    # in the `target` query param, which the server reads on a POST too.
     url = f"{creds['api_url']}/sysadmin/set-impersonator-target?{urllib.parse.urlencode({'target': target})}"
-    status, payload = http_request_allow_error("GET", url, token=creds["token"])
+    status, payload = _sysadmin_write(url, creds["token"])
     if status != 200:
         err(f"set-impersonator-target → {status}: {payload.get('error') or 'failed'}")
         if status in (401, 403):
@@ -8958,6 +8958,8 @@ _IMPERSONATION_ALLOWED_WRITE_PATHS = frozenset({
     "/workspace/tasks",            # activity list/count — a POST-shaped read
     "/workspace/tasks/analytics",  # activity analytics — a POST-shaped read
     "/dev/session",                # branch-env plumbing: mint a throwaway dev token
+    "/sysadmin/set-impersonator-target",    # staff plumbing: POST-only since 5 Dec 2026 (eeselapp/slack#13009)
+    "/sysadmin/clear-impersonator-target",  # staff plumbing: POST-only since 5 Dec 2026
 })
 
 def _is_write_command(args) -> bool:
@@ -9016,6 +9018,18 @@ def _refuse_impersonated_write(what: str) -> None:
     print("  Changing a customer's live setup takes a typed 'yes' at a terminal.", file=sys.stderr)
     print("  Run `eesel impersonate clear` to make this change as yourself.", file=sys.stderr)
     sys.exit(EXIT_IMPERSONATION_BLOCKED)
+
+
+def _sysadmin_write(url: str, token: str) -> tuple[int, dict]:
+    """POST a sysadmin write. The server made them POST-only on 5 Dec 2026
+    (eeselapp/slack#13009): a cross-site link could fire a GET with a sysadmin's
+    session. A server from before that answers the POST with a 405 that ran
+    nothing, so the call goes once more as the old GET. Drop the fallback once
+    that deploy is live."""
+    status, payload = http_request_allow_error("POST", url, token=token, body={})
+    if status == 405:
+        status, payload = http_request_allow_error("GET", url, token=token)
+    return status, payload
 
 
 def _impersonation_write_backstop(method: str, url: str) -> None:

@@ -5397,7 +5397,7 @@ class TestImpersonateCommand:
         args = eesel.build_parser(staff=True).parse_args(["impersonate", "victim-9"])
         rc = args.func(args)
         assert rc == 0
-        assert seen["method"] == "GET"
+        assert seen["method"] == "POST"
         assert "/sysadmin/set-impersonator-target?" in seen["url"]
         assert "target=victim-9" in seen["url"]
         # ok()/info() write to stderr.
@@ -5415,9 +5415,27 @@ class TestImpersonateCommand:
         args = eesel.build_parser(staff=True).parse_args(["impersonate", "clear"])
         rc = args.func(args)
         assert rc == 0
-        assert seen["method"] == "GET"
+        assert seen["method"] == "POST"
         assert seen["url"].endswith("/sysadmin/clear-impersonator-target")
         assert "cleared" in capsys.readouterr().err.lower()
+
+    def test_set_falls_back_to_get_on_an_old_server(self, tmp_config, monkeypatch):
+        # Until the POST-only server is live, a POST is a 405 that ran nothing.
+        eesel.save_creds(self._creds())
+        calls = []
+
+        def fake_http(method, url, *, token=None, body=None, **kw):
+            calls.append(method)
+            return (405, {}) if method == "POST" else (200, {"target": "victim-9"})
+
+        monkeypatch.setattr(eesel, "http_request_allow_error", fake_http)
+        args = eesel.build_parser(staff=True).parse_args(["impersonate", "victim-9"])
+        assert args.func(args) == 0
+        assert calls == ["POST", "GET"]
+
+    def test_impersonation_endpoints_pass_the_write_backstop(self):
+        assert "/sysadmin/set-impersonator-target" in eesel._IMPERSONATION_ALLOWED_WRITE_PATHS
+        assert "/sysadmin/clear-impersonator-target" in eesel._IMPERSONATION_ALLOWED_WRITE_PATHS
 
     def test_clear_while_impersonating_nonsysadmin_explains_the_trap(self, tmp_config, monkeypatch, capsys):
         # Clearing runs through the swap as the impersonated non-sysadmin, so the
