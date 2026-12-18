@@ -11183,6 +11183,135 @@ class TestTestWorkspaceWrites:
         assert out["write_test_workspace_ids"] == [self.TEST_WS]
 
 
+class TestWriteMode:
+    """`eesel impersonate <user> --write N --reason ...`: the server's write-ops
+    grant (sysadmin only, <= 30 min, audit-logged) is the approval, so while it
+    is live the CLI makes setup changes with no typed yes. Off it, nothing changed."""
+
+    WS = "cust-ws"
+
+    def _creds(self):
+        return {"is_impersonator": True, "api_url": "https://api.example", "token": "t", "workspace_id": "own-ws"}
+
+    def _target(self, monkeypatch, grant):
+        monkeypatch.setattr(eesel, "_get_impersonate_status", lambda c: {"allowed": True, "target_user_id": "auth0|cust"})
+        monkeypatch.setattr(eesel, "resolve_effective_workspace_id", lambda c: self.WS)
+        monkeypatch.setattr(eesel, "_impersonation_write_approved", False, raising=False)
+        monkeypatch.setattr(eesel, "_write_mode_grant", lambda c, ws: grant)
+
+    def test_a_live_grant_lets_the_write_run_without_a_prompt(self, monkeypatch, capsys):
+        self._target(monkeypatch, {"workspace_id": self.WS, "operations": ["all"], "expires_in_seconds": 600})
+        monkeypatch.setattr("builtins.input", lambda *a: (_ for _ in ()).throw(AssertionError("must not prompt")))
+        eesel._guard_impersonated_command(_ns(write=True, cmd="agents"), self._creds())
+        assert eesel._impersonation_write_approved is True
+        assert "write mode" in capsys.readouterr().err
+        eesel._impersonation_write_backstop("POST", "https://api.example/agents/a1/triggers")
+
+    def test_no_grant_still_refuses(self, monkeypatch):
+        self._target(monkeypatch, None)
+        with pytest.raises(SystemExit) as e:
+            eesel._guard_impersonated_command(_ns(write=True, cmd="agents"), self._creds())
+        assert e.value.code == eesel.EXIT_IMPERSONATION_BLOCKED
+
+    def _status_reply(self, monkeypatch, write_ops, seen=None):
+        def fake_urlopen(req, timeout=None):
+            if seen is not None:
+                seen.append(req.full_url)
+            return _FakeResp({"is_impersonator": True, "write_ops": write_ops})
+
+        monkeypatch.setattr(eesel.urllib.request, "urlopen", fake_urlopen)
+
+    def test_grant_lookup_asks_about_this_workspace(self, monkeypatch):
+        seen = []
+        grant = {"workspace_id": self.WS, "operations": ["all"], "expires_in_seconds": 60}
+        self._status_reply(monkeypatch, grant, seen)
+        assert eesel._write_mode_grant(self._creds(), self.WS) == grant
+        assert seen == [f"https://api.example/sysadmin/impersonator-status?workspace_id={self.WS}"]
+
+    @pytest.mark.parametrize(
+        "write_ops",
+        [
+            None,  # no grant
+            {"workspace_id": "other-ws", "operations": ["all"], "expires_in_seconds": 60},  # another workspace
+            {"workspace_id": "cust-ws", "operations": ["zendesk_leave_public_reply"], "expires_in_seconds": 60},  # one chat tool only
+            {"workspace_id": "cust-ws", "operations": ["all"], "expires_in_seconds": 0},  # lapsed
+            "garbage",
+        ],
+    )
+    def test_anything_short_of_a_covering_grant_is_no_grant(self, monkeypatch, write_ops):
+        self._status_reply(monkeypatch, write_ops)
+        assert eesel._write_mode_grant(self._creds(), self.WS) is None
+
+    def test_an_unreachable_server_is_no_grant(self, monkeypatch):
+        def boom(req, timeout=None):
+            raise OSError("down")
+
+        monkeypatch.setattr(eesel.urllib.request, "urlopen", boom)
+        assert eesel._write_mode_grant(self._creds(), self.WS) is None
+
+    def test_the_grant_endpoint_passes_the_backstop(self):
+        assert "/sysadmin/grant-write-ops" in eesel._IMPERSONATION_ALLOWED_WRITE_PATHS
+
+    def test_the_flag_is_not_the_write_command_tag(self):
+        args = eesel.build_parser(staff=True).parse_args(["impersonate", "victim-9", "--write", "10", "--reason", "fix"])
+        assert args.write_minutes == 10 and args.reason == "fix"
+        assert eesel._is_write_command(args) is False
+
+    def _cmd_creds(self):
+        return {"env": "prod", "api_url": "https://oracle.eesel.app", "workspace_id": "ws-1", "token": "auth0",
+                "refresh_token": "rt", "expires_at": int(time.time()) + 3600}
+
+    def _run(self, monkeypatch, argv):
+        calls = []
+
+        def fake_http(method, url, *, token=None, body=None, **kw):
+            calls.append((method, url, body))
+            if url.endswith("/sysadmin/grant-write-ops"):
+                return 200, {"duration_minutes": body["duration_minutes"]}
+            return 200, {"target": "victim-9"}
+
+        monkeypatch.setattr(eesel, "http_request_allow_error", fake_http)
+        monkeypatch.setattr(eesel, "resolve_effective_workspace_id", lambda c: self.WS)
+        args = eesel.build_parser(staff=True).parse_args(argv)
+        return args.func(args), calls
+
+    def test_impersonate_with_write_sets_the_target_then_grants_its_workspace(self, tmp_config, monkeypatch, capsys):
+        eesel.save_creds(self._cmd_creds())
+        rc, calls = self._run(monkeypatch, ["impersonate", "victim-9", "--write", "10", "--reason", "fix their Gorgias actions"])
+        assert rc == 0
+        assert "/sysadmin/set-impersonator-target?" in calls[0][1]
+        method, url, body = calls[1]
+        assert method == "POST" and url == "https://oracle.eesel.app/sysadmin/grant-write-ops"
+        assert body == {"workspace_id": self.WS, "duration_minutes": 10, "operations": "all", "reason": "fix their Gorgias actions"}
+        assert "Write mode on" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["impersonate", "victim-9", "--write", "10"],  # no reason
+            ["impersonate", "victim-9", "--write", "45", "--reason", "x"],  # over 30 minutes
+            ["impersonate", "victim-9", "--write", "0", "--reason", "x"],
+            ["impersonate", "clear", "--write", "5", "--reason", "x"],
+        ],
+    )
+    def test_bad_write_requests_send_nothing(self, tmp_config, monkeypatch, argv):
+        eesel.save_creds(self._cmd_creds())
+        rc, calls = self._run(monkeypatch, argv)
+        assert rc == 1 and calls == []
+
+    def test_write_for_the_current_target(self, tmp_config, monkeypatch):
+        eesel.save_creds(self._cmd_creds())
+        monkeypatch.setattr(eesel, "_get_impersonate_status", lambda c: {"allowed": True, "target_user_id": "auth0|cust"})
+        rc, calls = self._run(monkeypatch, ["impersonate", "--write", "5", "--reason", "x"])
+        assert rc == 0 and [c[1] for c in calls] == ["https://oracle.eesel.app/sysadmin/grant-write-ops"]
+
+    def test_write_with_nobody_impersonated_is_refused(self, tmp_config, monkeypatch):
+        eesel.save_creds(self._cmd_creds())
+        monkeypatch.setattr(eesel, "_get_impersonate_status", lambda c: {"allowed": True, "target_user_id": None})
+        rc, calls = self._run(monkeypatch, ["impersonate", "--write", "5", "--reason", "x"])
+        assert rc == 1 and calls == []
+
+
 class TestFileAndMemoryAccess:
     """`files access` / `memory list|access`: the Files page's On / Team only / Off."""
 

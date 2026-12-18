@@ -141,7 +141,12 @@ eesel memory access <key|name> team                 # set one memory On / Team o
 Both go through `/documents/audience-rules`, the same rules the dashboard
 writes. While impersonating, a set asks for a typed `yes`, except on eesel's
 own test workspaces, which the server lists in `/sysadmin/impersonator-status`:
-there it runs with no prompt.
+there it runs with no prompt. It also runs with no prompt in write mode:
+`eesel impersonate <user_id> --write <minutes> --reason "<why>"` (sysadmin
+only, 1-30 minutes) turns on the server's write-ops grant for that workspace,
+so setup changes and chat write tools run for real until it lapses, a new
+target is set or `eesel impersonate clear` runs. The server logs the grant and
+every write made while impersonating, with your user id.
 
 ## Tasks (workspace activity)
 

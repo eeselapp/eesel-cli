@@ -4922,6 +4922,14 @@ def cmd_impersonate(args) -> int:
     tools (email send, helpdesk reply, Slack post, etc.) are stubbed
     server-side so previewing can't accidentally fire real-world actions.
 
+    Write mode: `--write <minutes> --reason "<why>"` (1-30 min) turns on
+    POST /sysadmin/grant-write-ops for the target's workspace, the same grant the
+    dashboard's write-ops override is. While it is live, setup changes run with
+    no typed-yes prompt and chat write tools run for real; the server logs the
+    grant (with the reason) and every write. A new target or `clear` ends it.
+    `eesel impersonate --write N --reason ...` with no user turns it on for the
+    current target.
+
     Sticks for ~1 hour, or until you `eesel impersonate clear`. Always
     visible in `eesel whoami`.
 
@@ -4932,9 +4940,29 @@ def cmd_impersonate(args) -> int:
     """
     creds = require_creds()
     target = args.user_id
+    write_minutes = getattr(args, "write_minutes", None)
+    reason = (getattr(args, "reason", None) or "").strip()
+
+    if write_minutes is not None:
+        if target == "clear":
+            err("--write turns write mode on; `eesel impersonate clear` ends it. Use one or the other.")
+            return 1
+        if not 1 <= write_minutes <= 30:
+            err("--write takes 1-30 minutes.")
+            return 1
+        if not reason:
+            err('--write needs --reason "<why>": it goes on the audit line with the grant.')
+            return 1
+
+    if not target and write_minutes is not None:
+        status = _get_impersonate_status(creds)
+        if not (status and status.get("target_user_id")):
+            err("Not impersonating anyone: `eesel impersonate <user_id> --write N --reason ...`.")
+            return 1
+        return _grant_write_mode(creds, write_minutes, reason)
 
     if not target:
-        err("Usage: eesel impersonate <user_id>   or   eesel impersonate clear")
+        err("Usage: eesel impersonate <user_id> [--write MINUTES --reason WHY]   or   eesel impersonate clear")
         return 1
 
     if target == "clear":
@@ -4965,6 +4993,33 @@ def cmd_impersonate(args) -> int:
     ok(f"Impersonating: {payload.get('target') or target}")
     info("All subsequent `eesel` commands run as this user, in their workspace.")
     info("Run `eesel whoami` to confirm. Clear with `eesel impersonate clear`.")
+    if write_minutes is not None:
+        return _grant_write_mode(creds, write_minutes, reason)
+    return 0
+
+
+def _grant_write_mode(creds: dict, minutes: int, reason: str) -> int:
+    """Turn on write mode for the workspace this login now acts in: the server's
+    write-ops grant (POST /sysadmin/grant-write-ops, sysadmin only, 1-30 min,
+    audit-logged with the reason). The pre-dispatch guard reads it back on every
+    later command, so nothing is stored locally."""
+    workspace = resolve_effective_workspace_id(creds)
+    if not workspace:
+        err("Couldn't tell which workspace you're acting in, so write mode is off. Try again.")
+        return 1
+    status, payload = http_request_allow_error(
+        "POST",
+        f"{creds['api_url']}/sysadmin/grant-write-ops",
+        token=creds["token"],
+        body={"workspace_id": workspace, "duration_minutes": minutes, "operations": "all", "reason": reason},
+    )
+    if status != 200:
+        err(f"grant-write-ops → {status}: {payload.get('error') or payload.get('message') or 'failed'}")
+        return 1
+    granted = payload.get("duration_minutes") or minutes
+    ok(f"Write mode on in {workspace} for {granted} min.")
+    warn("Setup changes now run for real with no prompt, and chat write tools act for real (replies, emails, posts).")
+    info("Ends on its own, or now with `eesel impersonate clear` or a new target.")
     return 0
 
 
@@ -8562,8 +8617,10 @@ def build_parser(staff: bool = False, platform_hint: str | None = None) -> argpa
         description="Act as another user — every subsequent `eesel` command runs "
         "in their workspace. Combine with `eesel chat --trigger heartbeat` "
         "to preview their heartbeat, or just `eesel chat` for general "
-        "chat. WRITE tools are stubbed server-side so no real emails/"
-        "replies fire. Requires a sysadmin/impersonator account.",
+        "chat. Read-only by default: WRITE tools are stubbed server-side "
+        "and setup changes ask for a typed 'yes'. `--write MINUTES --reason WHY` "
+        "turns on time-boxed write mode (sysadmin only, audit-logged). "
+        "Requires a sysadmin/impersonator account.",
     )
     # Take a positional that's either a user_id or the literal "clear".
     sp.add_argument(
@@ -8571,6 +8628,14 @@ def build_parser(staff: bool = False, platform_hint: str | None = None) -> argpa
         nargs="?",
         help="Auth0 user id of the target (e.g. 'auth0|abc…', 'google-oauth2|…'). Pass 'clear' to drop the impersonation.",
     )
+    sp.add_argument(
+        "--write",
+        dest="write_minutes",  # not `write`: that attribute is the guard's write-command tag
+        type=int,
+        metavar="MINUTES",
+        help="Write mode for 1-30 minutes: setup changes and chat write tools run for real in their workspace. Needs --reason.",
+    )
+    sp.add_argument("--reason", help="Why you need write mode; recorded on the server's audit line.")
     sp.set_defaults(func=cmd_impersonate)
 
     # Hide the top-level back-compat aliases now that every subparser is added.
@@ -8930,8 +8995,11 @@ def _configure_output(args, global_flags: dict, creds: dict | None) -> None:
 #      any API call, and shows a banner on every command.
 #   2. A backstop in http_request — asks about any mutating HTTP method that a
 #      verb tag missed, so a forgotten command can't become a silent hole.
-# There is no flag, env var or non-interactive path that answers yes, so a
-# script, a cron or an agent pipeline gets a refusal, not a write.
+# No flag or env var answers yes, so a script, a cron or an agent pipeline gets
+# a refusal, not a write, with two exceptions the server decides: eesel's own
+# test workspaces, and write mode (`eesel impersonate --write N --reason ...`),
+# a sysadmin-only, time-boxed (<= 30 min) grant the server audit-logs, as it
+# does every write made while impersonating.
 # This is a CLI-side guard for the operator's own tool; a direct curl under a
 # live target still writes. The complete fix (server-side block-by-default) is a
 # separate, human-gated change.
@@ -8960,6 +9028,7 @@ _IMPERSONATION_ALLOWED_WRITE_PATHS = frozenset({
     "/dev/session",                # branch-env plumbing: mint a throwaway dev token
     "/sysadmin/set-impersonator-target",    # staff plumbing: POST-only since 5 Dec 2026 (eeselapp/slack#13009)
     "/sysadmin/clear-impersonator-target",  # staff plumbing: POST-only since 5 Dec 2026
+    "/sysadmin/grant-write-ops",            # turning write mode on (`impersonate --write`), audited server-side
 })
 
 def _is_write_command(args) -> bool:
@@ -9055,6 +9124,32 @@ def _impersonation_write_backstop(method: str, url: str) -> None:
         _refuse_impersonated_write(what)
 
 
+# Grants that cover the CLI's setup changes: the blanket one `--write` asks for,
+# or a narrower op the server may hand out for the CLI alone.
+_WRITE_MODE_OPERATIONS = frozenset({"all", "cli_setup"})
+
+
+def _write_mode_grant(creds: dict, workspace: str) -> dict | None:
+    """The live write-mode grant for `workspace`, as the server reports it
+    (`write_ops` on /sysadmin/impersonator-status), or None. Fail-closed: any
+    error, a different workspace, an op that doesn't cover setup changes or no
+    time left reads as no grant, so the typed-yes prompt stays."""
+    try:
+        url = f"{creds['api_url']}/sysadmin/impersonator-status?{urllib.parse.urlencode({'workspace_id': workspace})}"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {creds['token']}"}, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            grant = (json.loads(resp.read() or b"{}") or {}).get("write_ops")
+        if not isinstance(grant, dict) or str(grant.get("workspace_id")) != str(workspace):
+            return None
+        if not _WRITE_MODE_OPERATIONS & set(grant.get("operations") or []):
+            return None
+        if int(grant.get("expires_in_seconds") or 0) <= 0:
+            return None
+        return grant
+    except Exception:
+        return None
+
+
 def _guard_impersonated_command(args, creds: dict | None) -> None:
     """Before dispatch: if a real impersonation target is active, show a banner on
     every command and refuse the ones that would change the customer's setup.
@@ -9097,6 +9192,15 @@ def _guard_impersonated_command(args, creds: dict | None) -> None:
         # One of eesel's own test workspaces (the server's list): no customer to
         # protect, so writes run for real with no prompt, here and in chat.
         print(_color("  eesel test workspace — writes run for real", "33"), file=sys.stderr)
+        _impersonation_write_approved = True
+        return
+    grant = _write_mode_grant(creds, workspace)
+    if grant:
+        # Write mode (`eesel impersonate --write`): a sysadmin-only, time-boxed,
+        # server-audited grant for this workspace. It is the approval, so its
+        # writes run with no prompt until it lapses.
+        left = max(1, round(grant["expires_in_seconds"] / 60))
+        print(_color(f"  write mode — changes are real (~{left} min left)", "33"), file=sys.stderr)
         _impersonation_write_approved = True
         return
     if not _is_write_command(args):
